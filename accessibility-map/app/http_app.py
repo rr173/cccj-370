@@ -1,0 +1,198 @@
+"""HTTP transport for the accessibility-map editing/publishing service.
+
+Endpoints (JSON in/out; rational values accepted as integers, ``"p/q"``
+strings, decimal strings or ``[p, q]`` pairs):
+
+    POST /sites
+    POST /boundaries
+    POST /drafts
+    POST /drafts/{id}/ops
+    POST /drafts/{id}/preview
+    POST /drafts/{id}/approvals
+    POST /drafts/{id}/publish
+    GET  /drafts/{id}
+    GET  /map
+    GET  /map/publications/{n}
+    GET  /sites
+    GET  /entrances
+    GET  /publications
+    GET  /health
+"""
+
+from __future__ import annotations
+
+import json
+from fractions import Fraction
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Dict
+from urllib.parse import urlparse
+
+from .service import ConflictError, MapService, NotFoundError, ValidationError
+from .geometry import GeometryConflict, GeometryError
+
+
+class _ExactEncoder(json.JSONEncoder):
+    def default(self, o: Any) -> Any:
+        if isinstance(o, Fraction):
+            if o.denominator == 1:
+                return str(o.numerator)
+            return f"{o.numerator}/{o.denominator}"
+        if isinstance(o, (set, tuple)):
+            return list(o)
+        return super().default(o)
+
+
+def _dumps(payload: Any) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, cls=_ExactEncoder, indent=2).encode("utf-8")
+
+
+class Handler(BaseHTTPRequestHandler):
+    service: MapService = None  # type: ignore[assignment]
+
+    server_version = "AccessibilityMap/1.0"
+
+    def log_message(self, fmt: str, *args: Any) -> None:  # quiet by default
+        if getattr(self.server, "verbose", False):
+            super().log_message(fmt, *args)
+
+    # ------------------------------------------------------------------
+    def do_GET(self) -> None:
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        if path.startswith("/map/publications/"):
+            number_text = path.rsplit("/", 1)[1]
+            try:
+                number = int(number_text)
+            except ValueError:
+                self._error(404, "not_found", f"unknown publication {number_text!r}")
+                return
+            self._invoke(lambda: self.service.read_publication(number))
+            return
+        if path.startswith("/drafts/") and len(path.split("/")) == 3:
+            draft_id = path.split("/")[2]
+            self._invoke(lambda: self.service.get_draft(draft_id))
+            return
+        route = self._get_routes().get(path)
+        if route is None:
+            self._error(404, "not_found", f"no route for GET {path}")
+            return
+        self._invoke(lambda: route())
+
+    def do_POST(self) -> None:
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        route = self._post_routes().get(path)
+        if route is None:
+            # Parameterized POST routes.
+            if path.startswith("/drafts/"):
+                parts = path.split("/")
+                # ['', 'drafts', id, action]
+                if len(parts) == 4 and parts[3] in ("preview", "publish"):
+                    draft_id = parts[2]
+                    action = parts[3]
+                    self._invoke(
+                        lambda: (
+                            self.service.preview_draft(draft_id)
+                            if action == "preview"
+                            else self.service.publish_draft(draft_id, self._body())
+                        )
+                    )
+                    return
+                if len(parts) == 4 and parts[3] in ("ops", "approvals"):
+                    draft_id, sub = parts[2], parts[3]
+                    body = self._body()
+                    self._invoke(
+                        lambda: (
+                            self.service.add_operation(draft_id, body)
+                            if sub == "ops"
+                            else self.service.approve_draft(draft_id, body)
+                        )
+                    )
+                    return
+            self._error(404, "not_found", f"no route for POST {path}")
+            return
+        self._invoke(lambda: route(self._body()))
+
+    # ------------------------------------------------------------------
+    def _get_routes(self) -> Dict[str, Callable[[], Any]]:
+        service = self.service
+
+        return {
+            "/health": lambda: {"status": "ok"},
+            "/map": service.read_current_map,
+            "/sites": service.read_sites,
+            "/entrances": service.read_entrances,
+            "/publications": service.list_publications,
+        }
+
+    def _post_routes(self) -> Dict[str, Callable[[Dict[str, Any]], Any]]:
+        return {
+            "/sites": self.service.create_site,
+            "/boundaries": self.service.create_boundary,
+            "/drafts": self.service.create_draft,
+        }
+
+    # ------------------------------------------------------------------
+    def _body(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8") or "{}")
+        except json.JSONDecodeError as exc:
+            raise ValidationError(f"invalid JSON body: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ValidationError("request body must be a JSON object")
+        return payload
+
+    def _invoke(self, action: Callable[[], Any]) -> None:
+        try:
+            result = action()
+        except NotFoundError as exc:
+            self._error(404, "not_found", str(exc))
+        except ConflictError as exc:
+            self._error(409, "conflict", str(exc))
+        except GeometryConflict as exc:
+            self._error(409, "conflict", str(exc))
+        except (ValidationError, GeometryError, ValueError, KeyError) as exc:
+            self._error(422, "invalid_request", str(exc))
+        else:
+            self._send(200, result)
+
+    def _error(self, status: int, code: str, message: str) -> None:
+        self._send(status, {"error": {"code": code, "message": message}})
+
+    def _send(self, status: int, payload: Any) -> None:
+        data = _dumps(payload)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def build_server(host: str = "127.0.0.1", port: int = 8080, verbose: bool = False) -> ThreadingHTTPServer:
+    service = MapService()
+    server = ThreadingHTTPServer((host, port), Handler)
+    Handler.service = service
+    server.verbose = verbose  # type: ignore[attr-defined]
+    return server
+
+
+def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Accessibility map editing/publishing service")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args()
+    server = build_server(args.host, args.port, args.verbose)
+    print(f"accessibility-map service listening on http://{args.host}:{args.port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
