@@ -1,0 +1,4 @@
+# Local runtime data: append-only booking event journal and bytecode caches.
+/data/
+__pycache__/
+*.pyc

@@ -1,8 +1,10 @@
-"""HTTP transport for the accessibility-map editing/publishing service.
+"""HTTP transport for the accessibility-map editing/publishing service and
+the wheelchair shuttle booking service.
 
 Endpoints (JSON in/out; rational values accepted as integers, ``"p/q"``
 strings, decimal strings or ``[p, q]`` pairs):
 
+Map service:
     POST /sites
     POST /boundaries
     POST /drafts
@@ -17,6 +19,20 @@ strings, decimal strings or ``[p, q]`` pairs):
     GET  /entrances
     GET  /publications
     GET  /health
+
+Booking service:
+    POST   /trips
+    GET    /trips
+    GET    /trips/{id}
+    GET    /trips/{id}/manifest
+    POST   /orders
+    GET    /orders
+    GET    /orders/{id}
+    POST   /orders/{id}/cancel
+    POST   /closures
+    GET    /closures
+    GET    /closures/{id}
+    DELETE /closures/{id}
 """
 
 from __future__ import annotations
@@ -24,9 +40,10 @@ from __future__ import annotations
 import json
 from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict
-from urllib.parse import urlparse
+from typing import Any, Callable, Dict, Optional
+from urllib.parse import parse_qs, urlparse
 
+from .booking import BookingService
 from .service import ConflictError, MapService, NotFoundError, ValidationError
 from .geometry import GeometryConflict, GeometryError
 
@@ -48,6 +65,7 @@ def _dumps(payload: Any) -> bytes:
 
 class Handler(BaseHTTPRequestHandler):
     service: MapService = None  # type: ignore[assignment]
+    booking: BookingService = None  # type: ignore[assignment]
 
     server_version = "AccessibilityMap/1.0"
 
@@ -57,7 +75,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------
     def do_GET(self) -> None:
-        path = urlparse(self.path).path.rstrip("/") or "/"
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        query = parse_qs(parsed.query)
         if path.startswith("/map/publications/"):
             number_text = path.rsplit("/", 1)[1]
             try:
@@ -71,7 +91,26 @@ class Handler(BaseHTTPRequestHandler):
             draft_id = path.split("/")[2]
             self._invoke(lambda: self.service.get_draft(draft_id))
             return
-        route = self._get_routes().get(path)
+        if path.startswith("/trips/"):
+            parts = path.split("/")
+            # ['', 'trips', id] or ['', 'trips', id, 'manifest']
+            if len(parts) == 4 and parts[3] == "manifest":
+                trip_id = parts[2]
+                self._invoke(lambda: self.booking.get_manifest(trip_id))
+                return
+            if len(parts) == 3:
+                trip_id = parts[2]
+                self._invoke(lambda: self.booking.render_trip(trip_id))
+                return
+        if path.startswith("/orders/") and len(path.split("/")) == 3:
+            order_id = path.split("/")[2]
+            self._invoke(lambda: self.booking.get_order(order_id))
+            return
+        if path.startswith("/closures/") and len(path.split("/")) == 3:
+            closure_id = path.split("/")[2]
+            self._invoke(lambda: self.booking.get_closure(closure_id))
+            return
+        route = self._get_routes(query).get(path)
         if route is None:
             self._error(404, "not_found", f"no route for GET {path}")
             return
@@ -107,13 +146,34 @@ class Handler(BaseHTTPRequestHandler):
                         )
                     )
                     return
+            if path.startswith("/orders/"):
+                parts = path.split("/")
+                if len(parts) == 4 and parts[3] == "cancel":
+                    order_id = parts[2]
+                    self._invoke(lambda: self.booking.cancel_order(order_id))
+                    return
             self._error(404, "not_found", f"no route for POST {path}")
             return
         self._invoke(lambda: route(self._body()))
 
+    def do_DELETE(self) -> None:
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        parts = path.split("/")
+        if len(parts) == 3 and parts[1] == "closures":
+            closure_id = parts[2]
+            self._invoke(lambda: self.booking.revoke_closure(closure_id))
+            return
+        self._error(404, "not_found", f"no route for DELETE {path}")
+
     # ------------------------------------------------------------------
-    def _get_routes(self) -> Dict[str, Callable[[], Any]]:
+    def _get_routes(self, query: Optional[Dict[str, list]] = None) -> Dict[str, Callable[[], Any]]:
         service = self.service
+        booking = self.booking
+        query = query or {}
+
+        def first(name: str) -> Optional[str]:
+            values = query.get(name)
+            return values[0] if values else None
 
         return {
             "/health": lambda: {"status": "ok"},
@@ -121,6 +181,13 @@ class Handler(BaseHTTPRequestHandler):
             "/sites": service.read_sites,
             "/entrances": service.read_entrances,
             "/publications": service.list_publications,
+            "/trips": lambda: booking.list_trips(first("operating_day")),
+            "/orders": lambda: booking.list_orders(
+                first("operating_day"), first("status")
+            ),
+            "/closures": lambda: booking.list_closures(
+                first("operating_day"), first("entrance_id")
+            ),
         }
 
     def _post_routes(self) -> Dict[str, Callable[[Dict[str, Any]], Any]]:
@@ -128,6 +195,9 @@ class Handler(BaseHTTPRequestHandler):
             "/sites": self.service.create_site,
             "/boundaries": self.service.create_boundary,
             "/drafts": self.service.create_draft,
+            "/trips": self.booking.register_trip,
+            "/orders": self.booking.place_order,
+            "/closures": self.booking.register_closure,
         }
 
     # ------------------------------------------------------------------
@@ -168,10 +238,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def build_server(host: str = "127.0.0.1", port: int = 8080, verbose: bool = False) -> ThreadingHTTPServer:
+def build_server(
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    verbose: bool = False,
+    journal_path: Optional[str] = None,
+) -> ThreadingHTTPServer:
     service = MapService()
+    booking = BookingService(service, journal_path=journal_path)
     server = ThreadingHTTPServer((host, port), Handler)
     Handler.service = service
+    Handler.booking = booking
     server.verbose = verbose  # type: ignore[attr-defined]
     return server
 
@@ -183,9 +260,20 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument(
+        "--journal",
+        default="data/booking-events.jsonl",
+        help=(
+            "append-only booking event journal; booking state is rebuilt from "
+            "it on restart (pass an empty string to run without persistence)"
+        ),
+    )
     args = parser.parse_args()
-    server = build_server(args.host, args.port, args.verbose)
+    journal_path = args.journal or None
+    server = build_server(args.host, args.port, args.verbose, journal_path)
     print(f"accessibility-map service listening on http://{args.host}:{args.port}")
+    if journal_path:
+        print(f"booking event journal: {journal_path}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
