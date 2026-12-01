@@ -33,6 +33,18 @@ Booking service:
     GET    /closures
     GET    /closures/{id}
     DELETE /closures/{id}
+
+Operations handover / driver reports / finance batches:
+    POST /handovers                        freeze the day's confirmed roster + fares
+    GET  /handovers                        list handovers
+    GET  /handovers/{day}                  handover terms and full roster
+    GET  /handovers/{day}/roster           driver-facing roster with report state
+    GET  /handovers/{day}/segment          read one segment report (query params)
+    POST /handovers/{day}/reports          report a segment delivered / not
+    POST /handovers/{day}/batches          close a batch ("batch_id" in body)
+    GET  /handovers/{day}/batches          list the day's stored bills
+    GET  /handovers/{day}/batches/{id}     re-read one stored bill
+    GET  /batches                          list stored bills (optional filter)
 """
 
 from __future__ import annotations
@@ -45,6 +57,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .booking import BookingService
 from .service import ConflictError, MapService, NotFoundError, ValidationError
+from .settlement import SettlementService
 from .geometry import GeometryConflict, GeometryError
 
 
@@ -63,9 +76,15 @@ def _dumps(payload: Any) -> bytes:
     return json.dumps(payload, ensure_ascii=False, cls=_ExactEncoder, indent=2).encode("utf-8")
 
 
+def first_query(query: Dict[str, list], name: str) -> Optional[str]:
+    values = query.get(name)
+    return values[0] if values else None
+
+
 class Handler(BaseHTTPRequestHandler):
     service: MapService = None  # type: ignore[assignment]
     booking: BookingService = None  # type: ignore[assignment]
+    settlement: SettlementService = None  # type: ignore[assignment]
 
     server_version = "AccessibilityMap/1.0"
 
@@ -110,11 +129,72 @@ class Handler(BaseHTTPRequestHandler):
             closure_id = path.split("/")[2]
             self._invoke(lambda: self.booking.get_closure(closure_id))
             return
+        if path.startswith("/handovers/"):
+            self._get_handover_route(path, query)
+            return
+        if path.startswith("/batches/") and len(path.split("/")) == 3:
+            operating_day = path.split("/")[2]
+            self._invoke(lambda: self.settlement.list_batches(operating_day))
+            return
         route = self._get_routes(query).get(path)
         if route is None:
+            if path == "/roster" or path == "/reports":
+                day = first_query(query, "operating_day") or first_query(query, "day")
+                if path == "/roster" and day:
+                    self._invoke(lambda: self.settlement.get_roster(day))
+                    return
+                if day and path == "/reports":
+                    payload = {k: v[0] for k, v in query.items() if v}
+                    self._invoke(
+                        lambda: self.settlement.get_segment_report(day, payload)
+                    )
+                    return
+            if path.startswith("/operating-days/"):
+                parts = path.split("/")
+                if len(parts) == 4 and parts[3] in (
+                    "handover", "roster", "segments", "manifest"
+                ):
+                    day = parts[2]
+                    if parts[3] == "handover":
+                        self._invoke(lambda: self.settlement.get_handover(day))
+                    else:
+                        self._invoke(lambda: self.settlement.get_roster(day))
+                    return
             self._error(404, "not_found", f"no route for GET {path}")
             return
         self._invoke(lambda: route())
+
+    def _get_handover_route(self, path: str, query: Dict[str, list]) -> None:
+        """GET /handovers, /handovers/{day}, /roster, /segment, /batches/{id}."""
+
+        parts = path.split("/")
+        # ['', 'handovers'] / ['', 'handovers', day] /
+        # ['', 'handovers', day, 'roster'|'batches'|'segment'] /
+        # ['', 'handovers', day, 'batches', batch_id]
+        if len(parts) == 3:
+            day = parts[2]
+            self._invoke(lambda: self.settlement.get_handover(day))
+            return
+        if len(parts) == 4 and parts[3] in ("roster", "manifest", "segments"):
+            day = parts[2]
+            self._invoke(lambda: self.settlement.get_roster(day))
+            return
+        if len(parts) == 4 and parts[3] in ("batches", "bills"):
+            day = parts[2]
+            self._invoke(lambda: self.settlement.list_batches(day))
+            return
+        if len(parts) == 4 and parts[3] in ("segment", "reports"):
+            day = parts[2]
+            payload = {
+                key: values[0] for key, values in query.items() if values
+            }
+            self._invoke(lambda: self.settlement.get_segment_report(day, payload))
+            return
+        if len(parts) == 5 and parts[3] in ("batches", "bills"):
+            day, batch_id = parts[2], parts[4]
+            self._invoke(lambda: self.settlement.get_batch(day, batch_id))
+            return
+        self._error(404, "not_found", f"no route for GET {path}")
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path.rstrip("/") or "/"
@@ -152,9 +232,35 @@ class Handler(BaseHTTPRequestHandler):
                     order_id = parts[2]
                     self._invoke(lambda: self.booking.cancel_order(order_id))
                     return
+            if path.startswith("/handovers/"):
+                parts = path.split("/")
+                # ['', 'handovers', day, 'reports' | 'batches' | 'close']
+                if len(parts) == 4:
+                    day, action = parts[2], parts[3]
+                    body = self._body()
+                    if action == "reports":
+                        self._invoke(
+                            lambda: self.settlement.report_segment(day, body)
+                        )
+                        return
+                    if action in ("batches", "close", "bills"):
+                        def close_batch(body=body, day=day):
+                            batch_id = self._batch_id(body)
+                            return self.settlement.close_batch_for(day, batch_id)
+
+                        self._invoke(close_batch)
+                        return
             self._error(404, "not_found", f"no route for POST {path}")
             return
         self._invoke(lambda: route(self._body()))
+
+    @staticmethod
+    def _batch_id(body: Dict[str, Any]) -> str:
+        for key in ("batch_id", "batch_no", "batch", "id"):
+            value = body.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+        raise ValidationError("batch_id must be a non-empty string")
 
     def do_DELETE(self) -> None:
         path = urlparse(self.path).path.rstrip("/") or "/"
@@ -188,6 +294,12 @@ class Handler(BaseHTTPRequestHandler):
             "/closures": lambda: booking.list_closures(
                 first("operating_day"), first("entrance_id")
             ),
+            "/handovers": lambda: self.settlement.list_handovers(
+                first("operating_day")
+            ),
+            "/batches": lambda: self.settlement.list_batches(
+                first("operating_day")
+            ),
         }
 
     def _post_routes(self) -> Dict[str, Callable[[Dict[str, Any]], Any]]:
@@ -198,6 +310,7 @@ class Handler(BaseHTTPRequestHandler):
             "/trips": self.booking.register_trip,
             "/orders": self.booking.place_order,
             "/closures": self.booking.register_closure,
+            "/handovers": self.settlement.handover,
         }
 
     # ------------------------------------------------------------------
@@ -246,9 +359,11 @@ def build_server(
 ) -> ThreadingHTTPServer:
     service = MapService()
     booking = BookingService(service, journal_path=journal_path)
+    settlement = SettlementService(booking, journal_path=journal_path)
     server = ThreadingHTTPServer((host, port), Handler)
     Handler.service = service
     Handler.booking = booking
+    Handler.settlement = settlement
     server.verbose = verbose  # type: ignore[attr-defined]
     return server
 

@@ -16,6 +16,13 @@ import json
 import os
 from typing import Any, Dict, List
 
+# Event kinds written by the settlement (handover / driver report / finance
+# batch) service.  Both domains share one append-only journal; each replay
+# ignores the other domain's event kinds.
+SETTLEMENT_EVENT_TYPES = frozenset(
+    {"day_handed_over", "segment_reported", "batch_closed"}
+)
+
 
 class Journal:
     def __init__(self, path: str) -> None:

@@ -28,13 +28,14 @@ requests serialise into a single consistent allocation history.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from .persistence import Journal
+from .persistence import Journal, SETTLEMENT_EVENT_TYPES
 from .service import ConflictError, MapService, NotFoundError, ValidationError
 
 MIN_TRANSFER_GAP = 5
@@ -851,6 +852,10 @@ class BookingService:
         # command event, so only intent (not derived allocations) is journaled.
         for event in self._journal.read_events():
             kind = event["type"]
+            if kind in SETTLEMENT_EVENT_TYPES:
+                # Optional settlement history stored in the same journal file;
+                # this service ignores it and the settlement service replays it.
+                continue
             if kind == "trip_registered":
                 self._replay_trip(event)
             elif kind == "order_placed":

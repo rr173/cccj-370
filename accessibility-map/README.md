@@ -116,6 +116,51 @@
   保证同一地图发布号仍可由地图服务读出（生产部署可对地图服务使用同一套
   事件日志模式，或固定发布快照存储）。
 
+## 运营交接、司机核报与财务关账（`app/settlement.py`）
+
+预约域之外的独立结算阶段，共用同一把可重入锁与同一个只增 JSONL 日志。
+
+### 13. 运营日交接（一次冻结）
+- `POST /handovers` 由调度员对某运营日交接**当天已确认的订单**：
+  请求体 `{"operating_day": "...", "trips": {"<trip_id>": {"carrier":
+  "...", "base_fare_fen": N, "completion_bonus_fen": M}, ...}}`，必须覆盖当天
+  的所有班次（多给或不给均为 `422`）。金额为非负整数分。
+- 每个班次的承运方、每段基础费与“作为换乘末段班次时的完成奖励”被冻结；
+  名单（订单号、班次、上下车停靠、车位）同时被**快照复制**。此后预约取消、
+  候补补位、改签都不再改动交接名单；未确认（候补/已取消）订单不进名单。
+- **每个运营日只交接一次**；再次交接返回 `409`。
+- `GET /handovers/{day}` 读交接条款与名单；`GET /handovers/{day}/roster`
+  读司机视角名单（含每段当前核报版本）。
+
+### 14. 司机核报与版本冲突
+- 司机对名单内每一车段核报 `{"segment_key"|订单+班次+上下车序号,
+  "delivered": true|false, "seen_version": N}`。可随时更正。
+- `seen_version` 是核报人**上次所见**的该段核报版本，首次为 `0`。版本不匹配
+  （含并发提交同一版本）返回 `409`，仅一份被接受；随后可用
+  `GET /handovers/{day}/segment?segment_key=...`（或
+  `GET /handovers/{day}/roster`）重读当前版本与结果。
+- 名单外的车段不可核报（`422`）；未知运营日 `404`。
+
+### 15. 财务关账与差额滚动
+- `POST /handovers/{day}/batches`，请求体 `{"batch_id": "..."}`。
+- 每批按订单逐项列出“当前应付 − 该订单该项在此前各批累计已出账”的差额：
+  基础费按车段列，完成奖励单列为 `completion_bonus`，差额为零的项省略。
+- 已核报送达的车段应付对应班次的基础费；两段行程仅当**两段都送达**时应付
+  一次完成奖励，归**末段班次**的承运方；未核报（视为版本 0）与未送达均不产生费用。
+- 每项注明承运方、金额与计算依据的核报版本（含该段 `segment_key` 与
+  `version`），并给出各承运方小计 `subtotals` 与总计 `total_fen`。
+- 关账后改报产生**负数**差额（即使改报来自另一家承运方），也会如实反映在
+  受影响的完成奖励上；早期账单不可变，差额只出现在后续批次。
+- 空批合法（`items: []`, `empty: true`）。
+- 同一运营日重复请求**同一批号**返回原账单（逐字段一致，不会二次计费）。
+- 每次关账在锁内取**同一份完整核报快照**，并发关账不会把同一差额付两次。
+- `GET /handovers/{day}/batches` 与 `GET /handovers/{day}/batches/{batch_id}`
+  重读已发出的账单；`GET /batches` 亦按运营日过滤列出。
+- 交接与核报、账单事件同样写入 JSONL（`day_handed_over`、`segment_reported`、
+  `batch_closed`），重启后逐项重读原账单并继续核报/出账；日志尾部半行写入
+  仍安全忽略（预约域与结算域共享同一个日志文件，各自重放并忽略对方的
+  事件类型）。
+
 ## HTTP 接口
 
 | 方法 | 路径 | 说明 |
@@ -145,10 +190,21 @@
 | GET  | `/closures` | 封闭清单（可按 `operating_day`、`entrance_id` 过滤） |
 | GET  | `/closures/{id}` | 查看单个封闭 |
 | DELETE | `/closures/{id}` | 撤销封闭并触发候补补位 |
+| POST | `/handovers` | 按运营日交接：冻结已确认订单名单并给定各班次承运方与金额 |
+| GET  | `/handovers` | 交接清单（可按 `operating_day` 过滤） |
+| GET  | `/handovers/{day}` | 交接条款与完整名单 |
+| GET  | `/handovers/{day}/roster` | 司机视角名单（含各段核报版本与结果） |
+| GET  | `/handovers/{day}/segment` | 读取单段核报（查询参数给出车段） |
+| POST | `/handovers/{day}/reports` | 司机核报/更正某车段（带 `seen_version`，过期冲突 409） |
+| POST | `/handovers/{day}/batches` | 财务按批号关账（`{"batch_id": ...}`），空批亦可 |
+| GET  | `/handovers/{day}/batches` | 该运营日已关账账单清单 |
+| GET  | `/handovers/{day}/batches/{batch_id}` | 逐项重读原账单 |
+| GET  | `/batches` | 账单清单（可按 `operating_day` 过滤） |
 | GET  | `/health` | 健康检查 |
 
-错误码：`404` 不存在（含未知发布号、班次、订单、封闭）；`409` 竞争冲突/
-陈旧批准/同订单号不同请求；`422` 几何、行程或输入校验失败。
+错误码：`404` 不存在（含未知发布号、班次、订单、封闭、未交接运营日、未知批号）；
+`409` 竞争冲突/陈旧批准/同订单号不同请求/重复交接/陈旧核报版本；
+`422` 几何、行程或输入校验失败。
 
 ## 本地运行
 
@@ -159,7 +215,19 @@ python3 -m app.http_app --host 127.0.0.1 --port 8080 \
 ```
 
 预约事件默认写入 `data/booking-events.jsonl`；传 `--journal ""` 可运行在
-纯内存模式（重启不保留预约）。
+纯内存模式（重启不保留预约与结算）。交接、核报与账单事件写入同一日志，
+重启后逐项重读原账单并继续核报/出账。
+
+```bash
+# 一个最小的交接 → 核报 → 关账流程（需先有当天班次与已确认订单）
+curl -s localhost:8080/handovers/$DAY/roster
+curl -s -X POST localhost:8080/handovers -H 'Content-Type: application/json' \
+  -d '{"operating_day":"'$DAY'","trips":{"T1":{"carrier":"A","base_fare_fen":1000,"completion_bonus_fen":500}}}'
+curl -s -X POST localhost:8080/handovers/$DAY/reports -H 'Content-Type: application/json' \
+  -d '{"order_id":"o1","trip_id":"T1","boarding":0,"alighting":1,"delivered":true,"seen_version":0}'
+curl -s -X POST localhost:8080/handovers/$DAY/batches -H 'Content-Type: application/json' \
+  -d '{"batch_id":"B1"}'
+```
 
 ## 本地复跑测试
 
@@ -184,6 +252,15 @@ python3 -m unittest discover -s tests -v
 半行日志容错、20 线程并发不超卖；HTTP 层 8 个端到端用例在真实本地
 socket 上验证（含带日志重启）。
 
+运营交接 / 司机核报 / 财务关账领域层 33 个用例覆盖：交接冻结当天已确认
+订单且只看一次、候补不报名单、条款须覆盖全部当天班次、金额非负整数、
+名单外车段拒报、核报版本推进与更正、陈旧/并发同版本只收一份、
+两段行程双送达才付一次完成奖励且归末段承运方、未核报与未送达不计费、
+零差额省略、空批、重复批号原样重读、并发关账不重复支付、关账后改报产生
+负数（含另一承运方改报影响完成奖励）、跨日/跨批隔离、共享日志重启后逐项
+重读账单并继续核报出账；HTTP 层另 9 个端到端用例（含交接/核报/关账/重读、
+409/404/422 映射、别名与带日志重启）。
+
 ## 目录结构
 
 ```
@@ -193,12 +270,15 @@ accessibility-map/
 │   ├── geometry.py    # 共界折线、锚点、三种编辑的精确重映射与保护
 │   ├── service.py     # 场地/共界/草稿/审阅/发布/快照领域服务
 │   ├── booking.py     # 班次/订单/候补/封闭/改签的接驳预约领域服务
-│   ├── persistence.py # 接驳事件的只增 JSONL 日志与确定性重放
+│   ├── settlement.py  # 运营交接/司机核报/财务关账与不可变账单
+│   ├── persistence.py # 只增 JSONL 日志与确定性重放
 │   └── http_app.py    # 标准库 HTTP 传输与错误码映射
 ├── tests/
 │   ├── test_domain.py
 │   ├── test_booking.py
 │   ├── test_http.py
-│   └── test_booking_http.py
+│   ├── test_booking_http.py
+│   ├── test_settlement.py
+│   └── test_settlement_http.py
 └── README.md
 ```

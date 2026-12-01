@@ -14,6 +14,7 @@ from http.server import ThreadingHTTPServer
 from app.booking import BookingService
 from app.http_app import Handler
 from app.service import MapService
+from app.settlement import SettlementService
 from tests.test_booking import DAY, three_site_map, two_site_map
 
 
@@ -21,9 +22,13 @@ class BookingHttpHarness:
     def __init__(self, journal_path=None):
         self.service = MapService()
         self.booking = BookingService(self.service, journal_path=journal_path)
+        self.settlement = SettlementService(
+            self.booking, journal_path=journal_path
+        )
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         Handler.service = self.service
         Handler.booking = self.booking
+        Handler.settlement = self.settlement
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 

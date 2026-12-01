@@ -11,15 +11,20 @@ from http.server import ThreadingHTTPServer
 
 from app.http_app import Handler, MapService
 from app.booking import BookingService
+from app.settlement import SettlementService
 
 
 class HttpHarness:
     def __init__(self, journal_path=None):
         self.service = MapService()
         self.booking = BookingService(self.service, journal_path=journal_path)
+        self.settlement = SettlementService(
+            self.booking, journal_path=journal_path
+        )
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         Handler.service = self.service
         Handler.booking = self.booking
+        Handler.settlement = self.settlement
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
