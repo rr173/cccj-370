@@ -45,6 +45,21 @@ Operations handover / driver reports / finance batches:
     GET  /handovers/{day}/batches          list the day's stored bills
     GET  /handovers/{day}/batches/{id}     re-read one stored bill
     GET  /batches                          list stored bills (optional filter)
+
+Electric fleet scheduling (EV assignment + yard charging):
+    POST   /fleet/vehicles                 register a day's vehicle (slot support,
+                                           battery cap, midnight charge)
+    GET    /fleet/vehicles?operating_day=  list the day's vehicles
+    POST   /fleet/chargers                 register a day's yard charger
+    GET    /fleet/chargers?operating_day= list chargers (with active blocks)
+    POST   /fleet/blocks                   register a charger downtime window
+    GET    /fleet/blocks                   list active blocks (day/charger filters)
+    GET    /fleet/blocks/{id}              read one block
+    DELETE /fleet/blocks/{id}              revoke a block (idempotent)
+    POST   /fleet/plans                    submit/replace/clear a numbered plan
+                                           (operating_day, plan_no, version, trips)
+    GET    /fleet/plans?operating_day=      list plans (optionally for one day)
+    GET    /fleet/plans/{day}/{plan_no}    read one plan with assignments + charges
 """
 
 from __future__ import annotations
@@ -56,6 +71,7 @@ from typing import Any, Callable, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
 from .booking import BookingService
+from .fleet import FleetService
 from .service import ConflictError, MapService, NotFoundError, ValidationError
 from .settlement import SettlementService
 from .geometry import GeometryConflict, GeometryError
@@ -85,6 +101,7 @@ class Handler(BaseHTTPRequestHandler):
     service: MapService = None  # type: ignore[assignment]
     booking: BookingService = None  # type: ignore[assignment]
     settlement: SettlementService = None  # type: ignore[assignment]
+    fleet: FleetService = None  # type: ignore[assignment]
 
     server_version = "AccessibilityMap/1.0"
 
@@ -131,6 +148,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.startswith("/handovers/"):
             self._get_handover_route(path, query)
+            return
+        if path.startswith("/fleet/"):
+            self._get_fleet_route(path, query)
             return
         if path.startswith("/batches/") and len(path.split("/")) == 3:
             operating_day = path.split("/")[2]
@@ -269,7 +289,71 @@ class Handler(BaseHTTPRequestHandler):
             closure_id = parts[2]
             self._invoke(lambda: self.booking.revoke_closure(closure_id))
             return
+        # /fleet/blocks/{id}
+        if len(parts) == 4 and parts[1] == "fleet" and parts[2] == "blocks":
+            block_id = parts[3]
+            self._invoke(lambda: self.fleet.revoke_block(block_id))
+            return
         self._error(404, "not_found", f"no route for DELETE {path}")
+
+    def _get_fleet_route(self, path: str, query: Dict[str, list]) -> None:
+        """GET routes under /fleet: registries, blocks and plans."""
+
+        parts = path.split("/")
+        # ['', 'fleet', 'vehicles' | 'chargers' | 'blocks' | 'plans', ...]
+        if len(parts) == 3:
+            kind = parts[2]
+            if kind == "vehicles":
+                day = first_query(query, "operating_day")
+                if day is None:
+                    self._error(
+                        422, "invalid_request",
+                        "operating_day query parameter is required",
+                    )
+                    return
+                self._invoke(lambda: self.fleet.list_vehicles(day))
+                return
+            if kind == "chargers":
+                day = first_query(query, "operating_day")
+                if day is None:
+                    self._error(
+                        422, "invalid_request",
+                        "operating_day query parameter is required",
+                    )
+                    return
+                self._invoke(lambda: self.fleet.list_chargers(day))
+                return
+            if kind == "blocks":
+                self._invoke(
+                    lambda: self.fleet.list_blocks(
+                        first_query(query, "operating_day"),
+                        first_query(query, "charger_id"),
+                    )
+                )
+                return
+            if kind in ("plans", "schedules"):
+                self._invoke(
+                    lambda: self.fleet.list_plans(
+                        first_query(query, "operating_day")
+                    )
+                )
+                return
+        # /fleet/blocks/{id}
+        if len(parts) == 4 and parts[2] == "blocks":
+            block_id = parts[3]
+            self._invoke(lambda: self.fleet.get_block(block_id))
+            return
+        # /fleet/plans/{operating_day}/{plan_no} (and /fleet/schedules/...)
+        if len(parts) == 5 and parts[2] in ("plans", "schedules"):
+            operating_day, plan_text = parts[3], parts[4]
+            try:
+                plan_no = int(plan_text)
+            except ValueError:
+                self._error(404, "not_found", f"unknown plan number {plan_text!r}")
+                return
+            self._invoke(lambda: self.fleet.get_plan(operating_day, plan_no))
+            return
+        self._error(404, "not_found", f"no route for GET {path}")
 
     # ------------------------------------------------------------------
     def _get_routes(self, query: Optional[Dict[str, list]] = None) -> Dict[str, Callable[[], Any]]:
@@ -311,6 +395,11 @@ class Handler(BaseHTTPRequestHandler):
             "/orders": self.booking.place_order,
             "/closures": self.booking.register_closure,
             "/handovers": self.settlement.handover,
+            "/fleet/vehicles": self.fleet.register_vehicle,
+            "/fleet/chargers": self.fleet.register_charger,
+            "/fleet/blocks": self.fleet.register_block,
+            "/fleet/plans": self.fleet.submit_plan,
+            "/fleet/schedules": self.fleet.submit_plan,
         }
 
     # ------------------------------------------------------------------
@@ -360,10 +449,12 @@ def build_server(
     service = MapService()
     booking = BookingService(service, journal_path=journal_path)
     settlement = SettlementService(booking, journal_path=journal_path)
+    fleet = FleetService(booking, journal_path=journal_path)
     server = ThreadingHTTPServer((host, port), Handler)
     Handler.service = service
     Handler.booking = booking
     Handler.settlement = settlement
+    Handler.fleet = fleet
     server.verbose = verbose  # type: ignore[attr-defined]
     return server
 

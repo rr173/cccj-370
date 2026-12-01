@@ -12,6 +12,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 
 from app.booking import BookingService
+from app.fleet import FleetService
 from app.http_app import Handler
 from app.service import MapService
 from app.settlement import SettlementService
@@ -25,10 +26,12 @@ class SettlementHttpHarness:
         self.settlement = SettlementService(
             self.booking, journal_path=journal_path
         )
+        self.fleet = FleetService(self.booking, journal_path=journal_path)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         Handler.service = self.service
         Handler.booking = self.booking
         Handler.settlement = self.settlement
+        Handler.fleet = self.fleet
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 

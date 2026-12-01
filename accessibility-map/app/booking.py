@@ -35,7 +35,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from .persistence import Journal, SETTLEMENT_EVENT_TYPES
+from .persistence import FLEET_EVENT_TYPES, Journal, SETTLEMENT_EVENT_TYPES
 from .service import ConflictError, MapService, NotFoundError, ValidationError
 
 MIN_TRANSFER_GAP = 5
@@ -852,9 +852,10 @@ class BookingService:
         # command event, so only intent (not derived allocations) is journaled.
         for event in self._journal.read_events():
             kind = event["type"]
-            if kind in SETTLEMENT_EVENT_TYPES:
-                # Optional settlement history stored in the same journal file;
-                # this service ignores it and the settlement service replays it.
+            if kind in SETTLEMENT_EVENT_TYPES or kind in FLEET_EVENT_TYPES:
+                # Optional settlement/fleet history stored in the same
+                # journal file; this service ignores it and each owning
+                # service replays its own events.
                 continue
             if kind == "trip_registered":
                 self._replay_trip(event)

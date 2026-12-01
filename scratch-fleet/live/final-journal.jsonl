@@ -1,0 +1,7 @@
+{"operating_day": "2026-12-10", "publication": 6, "slots": [{"code": "W1", "equipment": "manual"}], "stops": [{"entrance_id": "e-1", "minute": 60, "position": {"x": "250", "y": "0"}, "sequence": 0, "site_id": "depot"}, {"entrance_id": "e-2", "minute": 120, "position": {"x": "500", "y": "0"}, "sequence": 1, "site_id": "depot"}], "trip_id": "T1", "type": "trip_registered"}
+{"battery_cap": 100, "midnight_charge": 0, "operating_day": "2026-12-10", "slots": [{"code": "W1", "equipment": "manual"}], "type": "vehicle_registered", "vehicle_id": "V1"}
+{"charger_id": "C1", "operating_day": "2026-12-10", "type": "charger_registered"}
+{"assignment": {"T1": "V1"}, "charging": {"V1": [{"charger_id": "C1", "end_minute": 30, "start_minute": 0}]}, "operating_day": "2026-12-10", "plan_no": 1, "trips": [{"energy": 30, "trip_id": "T1"}], "type": "plan_submitted", "version": 1}
+{"assignment": {"T1": "V1"}, "charging": {"V1": [{"charger_id": "C1", "end_minute": 20, "start_minute": 0}]}, "operating_day": "2026-12-10", "plan_no": 1, "trips": [{"energy": 20, "trip_id": "T1"}], "type": "plan_submitted", "version": 2}
+{"operating_day": "2026-12-10", "plan_no": 1, "trips": [], "type": "plan_submitted", "version": 3}
+{"assignment": {"T1": "V1"}, "charging": {"V1": [{"charger_id": "C1", "end_minute": 30, "start_minute": 0}]}, "operating_day": "2026-12-10", "plan_no": 2, "trips": [{"energy": 30, "trip_id": "T1"}], "type": "plan_submitted", "version": 1}

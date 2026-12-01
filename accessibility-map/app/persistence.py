@@ -23,6 +23,18 @@ SETTLEMENT_EVENT_TYPES = frozenset(
     {"day_handed_over", "segment_reported", "batch_closed"}
 )
 
+# Event kinds written by the electric fleet scheduling service.  The booking
+# replay loop ignores them; they are replayed solely by the fleet domain.
+FLEET_EVENT_TYPES = frozenset(
+    {
+        "vehicle_registered",
+        "charger_registered",
+        "charger_block_registered",
+        "charger_block_revoked",
+        "plan_submitted",
+    }
+)
+
 
 class Journal:
     def __init__(self, path: str) -> None:

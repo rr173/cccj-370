@@ -1,7 +1,8 @@
 # 市政无障碍地图：编辑、发布与轮椅接驳预约服务
 
 面向市政无障碍地图的边界/入口编辑、双侧审阅与原子发布，以及发车前轮椅
-接驳班次登记、订单候补与入口封闭改签的 HTTP 服务。只依赖 Python 3.10+
+接驳班次登记、订单候补与入口封闭改签、电动车队车辆/充电桩排班与充电时段
+求解的 HTTP 服务。只依赖 Python 3.10+
 标准库，无需绘图界面，测试可本地一键复跑。
 
 ## 设计要点（与需求逐条对应）
@@ -161,6 +162,81 @@
   仍安全忽略（预约域与结算域共享同一个日志文件，各自重放并忽略对方的
   事件类型）。
 
+## 电动车发车排班（`app/fleet.py`）
+
+发车前，调度员选定一个运营日和一组**已登记的接驳班次**（沿用预约域的
+`/trips`，乘客已订的班次与车位编号保持不变），提交编号排班后得到：每个班次
+所用车辆，以及每辆车在车场使用的充电桩与连续充电时段。只依赖标准库，与预约、
+交接、结算共用同一把可重入锁和同一个只增 JSONL 日志。
+
+### 16. 当天登记：车辆、充电桩、停用时段（当天固定）
+- `POST /fleet/vehicles` 按运营日登记可用车辆：`id`、`slots`
+  （该车支持的轮椅位编号 `code` + 设备类型 `equipment`，逐位给出）、
+  `battery_cap`（电池上限，正整数）、`midnight_charge`（当天零点电量，
+  `0 ≤ midnight_charge ≤ cap`）。**每天最多 6 辆车**；同一运营日重复登记
+  同一车号返回 `422`，登记信息当天不可变（没有更新接口，需要变更请在次日
+  登记）。
+- `POST /fleet/chargers` 登记当天车场充电桩（`id` + `operating_day`）。
+- `POST /fleet/blocks` 登记某充电桩的停用时段
+  `[start_minute, end_minute)`（含起点、不含终点），必须落在
+  `0 ≤ start < end ≤ 1440`；`GET /fleet/blocks`、`GET /fleet/blocks/{id}`、
+  `DELETE /fleet/blocks/{id}`（幂等撤销）。
+- **新增停用若与任何已生效排班的充电时段半开相交，返回 `409` 并列出冲突的
+  排班号/车辆/时段**，停用不登记；只在边界相接（一个时段的终点等于另一个的
+  起点）允许。撤销停用不影响已生效排班。
+
+### 17. 排班求解：最少车辆 + 能量/充电/桩约束
+- `POST /fleet/plans` 请求体：`{"operating_day", "plan_no"（正整数）,
+  "version"（首次为 0）, "trips": [{"trip_id", "energy"} ...]}`。
+  每份排班**最多 12 个班次**；`energy` 为该班次全程非负整数耗电量。
+- 班次必须已在预约域登记、属于同一运营日、**至少两个停靠**，且首末停靠在
+  **同一车场**（首站出发时刻 = 第一停靠分钟，末站返回时刻 = 最后停靠分钟；
+  停靠分钟均在 `[0,1440]`）。
+- 车辆兼容：分配车辆的 `slots` 必须逐编号、逐设备类型覆盖该班次登记的
+  **全部车位**（保留预约域的车位编号与设备类型）。
+- 时间/电量均为整数；行驶窗口 `[首停分钟, 末停分钟)` 半开，同一辆车的两个
+  行驶窗口不得相交（首尾相接允许）。
+- 充电只在车场进行：每辆车**只可在首班出发前、或相邻两班之间各安排一次
+  连续充电**（一个间隙至多一个不拆分的窗口），每分钟补 1 单位，充电后电量
+  不超过 `battery_cap`；每个班次出发前电量必须 ≥ 该班耗电量。
+- 同一充电桩同一时刻只能给一辆车充电；充电窗口不得落入任何活跃停用时段，
+  也不得与其它生效排班在同一桩上的窗口相交（跨排班可在不同时段共用桩）。
+- 求解按**使用车辆数最少**枚举（1…当天可用车数的组合），同数并列时取确定性
+  顺序的第一个可行解；在满足全部约束的方案中优先总充电分钟最少、窗口最短的
+  安排，便于跨排班共享充电桩。引擎分两层：先做班次→车辆的回溯分配（带时间
+  冲突剪枝），再对每个分配做“按车辆电量关键长度 + 跨车/跨桩 MRV 放置”的
+  联合回溯；带 10 秒时间预算保护。无解返回 `422`（`no feasible fleet
+  assignment...`），**原排班保持不变**。
+
+### 18. 多份生效排班与版本整份替换
+- 同一运营日可有多份生效排班，以 `(operating_day, plan_no)` 标识。
+- 一个班次同一时间只能出现在**一份未清空**的排班中（否则 `409` 并指出占用它
+  的排班号）；一辆车当天也只归一份排班使用（替换某排班时，该排班旧版本自身
+  的车辆与桩窗口先视为释放，再整份重算）；充电桩可被不同排班在互不相交的
+  时段使用。
+- 首次提交请求携带 `version: 0`（不存在安排的隐式基线版本为 0），**成功后安排
+  版本为 1 且每次提交（含清空）都递增**；之后提交必须携带 `GET` 读到的当前
+  版本，服务端在同一把锁内完成“校验版本 → 求解新方案 → 写日志 → 整份替换”：
+  - 版本过期（含并发提交同一版本、新排班却带非 0 版本）返回 `409`，原安排与
+    版本不变；
+  - 新方案无解或输入非法返回 `422`，原安排保留；
+  - 提交 `trips: []` 清空该排班（`cleared: true`，车辆/充电占用全部释放），
+    **版本照常递增并保留**，清空后可用读到的当前版本再次提交。
+- 读取：`GET /fleet/plans`（可按 `operating_day` 过滤）与
+  `GET /fleet/plans/{day}/{plan_no}` 返回版本、每个班次的 `vehicle_id` 与
+  `energy`、每辆用车的 `charger_id/start_minute/end_minute/duration_minutes`
+  及 `vehicle_count`。
+
+### 19. 并发与重启一致性
+- 车辆/充电桩/停用登记、排班提交/替换/清空、停用撤销全部在预约域同一把
+  `RLock` 内串行；并发提交、并发停用与排班提交不会产生超订的车或桩。
+- 每条被接受的车队命令在返回成功前追加到同一个 JSONL 并 `fsync`
+  （事件 `vehicle_registered`、`charger_registered`、
+  `charger_block_registered`、`charger_block_revoked`、`plan_submitted`）；
+  重启时车队服务按事件确定性重放登记、停用状态与**完整排班（含分配与充电
+  窗口、版本号）**，预约/结算重放各自忽略车队事件，车队重放忽略它们的事件。
+  日志尾部半行写入仍安全忽略。已有预约、交接与结算记录不受影响，可继续使用。
+
 ## HTTP 接口
 
 | 方法 | 路径 | 说明 |
@@ -200,11 +276,25 @@
 | GET  | `/handovers/{day}/batches` | 该运营日已关账账单清单 |
 | GET  | `/handovers/{day}/batches/{batch_id}` | 逐项重读原账单 |
 | GET  | `/batches` | 账单清单（可按 `operating_day` 过滤） |
+| POST | `/fleet/vehicles` | 按运营日登记电动车（轮椅位编号/设备类型、电池上限、零点电量；每天≤6 辆） |
+| GET  | `/fleet/vehicles` | 车辆清单（`operating_day` 查询参数必填） |
+| POST | `/fleet/chargers` | 按运营日登记车场充电桩 |
+| GET  | `/fleet/chargers` | 充电桩清单（含各桩活跃停用时段；`operating_day` 必填） |
+| POST | `/fleet/blocks` | 登记充电桩停用时段（半开 `[start,end)`，与生效充电冲突返回 409） |
+| GET  | `/fleet/blocks` | 停用时段清单（可按 `operating_day`、`charger_id` 过滤，仅活跃） |
+| GET  | `/fleet/blocks/{id}` | 查看单个停用时段（含已撤销状态） |
+| DELETE | `/fleet/blocks/{id}` | 撤销充电桩停用时段（幂等） |
+| POST | `/fleet/plans` | 提交/整份替换/清空编号排班（带 `version`；首次 `0`，空 trips 清空） |
+| GET  | `/fleet/plans` | 排班清单（可按 `operating_day` 过滤） |
+| GET  | `/fleet/plans/{day}/{plan_no}` | 读取排班：各班次车辆、各车充电桩与充电时段、版本 |
 | GET  | `/health` | 健康检查 |
 
-错误码：`404` 不存在（含未知发布号、班次、订单、封闭、未交接运营日、未知批号）；
-`409` 竞争冲突/陈旧批准/同订单号不同请求/重复交接/陈旧核报版本；
-`422` 几何、行程或输入校验失败。
+错误码：`404` 不存在（含未知发布号、班次、订单、封闭、未交接运营日、未知批号、
+未知排班/停用时段）；
+`409` 竞争冲突/陈旧批准/同订单号不同请求/重复交接/陈旧核报版本/**陈旧排班版本、
+班次已在其它生效排班、停用时段与生效充电相交**；
+`422` 几何、行程、输入校验失败，以及**排班在现有车辆/充电桩/电量约束下无可行解**
+（原排班保留）。
 
 ## 本地运行
 
@@ -227,6 +317,29 @@ curl -s -X POST localhost:8080/handovers/$DAY/reports -H 'Content-Type: applicat
   -d '{"order_id":"o1","trip_id":"T1","boarding":0,"alighting":1,"delivered":true,"seen_version":0}'
 curl -s -X POST localhost:8080/handovers/$DAY/batches -H 'Content-Type: application/json' \
   -d '{"batch_id":"B1"}'
+```
+
+电动车排班的最小流程（先有当天班次，班次首末停靠同车场）：
+
+```bash
+DAY=2026-12-10
+# 登记当天车辆（W1 号轮椅位适配 manual 设备；上限 100，零点 0 电）与充电桩
+curl -s -X POST localhost:8080/fleet/vehicles -H 'Content-Type: application/json' \
+  -d '{"id":"V1","operating_day":"'$DAY'",
+       "slots":[{"code":"W1","equipment":"manual"}],
+       "battery_cap":100,"midnight_charge":0}'
+curl -s -X POST localhost:8080/fleet/chargers -H 'Content-Type: application/json' \
+  -d '{"id":"C1","operating_day":"'$DAY'"}'
+# 首次提交版本 0：每个班次给非负耗电量；返回每班次车辆与各车充电时段
+curl -s -X POST localhost:8080/fleet/plans -H 'Content-Type: application/json' \
+  -d '{"operating_day":"'$DAY'","plan_no":1,"version":0,
+       "trips":[{"trip_id":"T1","energy":30},{"trip_id":"T2","energy":30}]}'
+# 重读当前安排与版本；之后替换必须带上返回的 version
+curl -s localhost:8080/fleet/plans/'$DAY'/1
+# 登记/撤销充电桩停用时段（与生效充电冲突会返回 409）
+curl -s -X POST localhost:8080/fleet/blocks -H 'Content-Type: application/json' \
+  -d '{"operating_day":"'$DAY'","charger_id":"C1",
+       "start_minute":700,"end_minute":800}'
 ```
 
 ## 本地复跑测试
@@ -261,6 +374,21 @@ socket 上验证（含带日志重启）。
 重读账单并继续核报出账；HTTP 层另 9 个端到端用例（含交接/核报/关账/重读、
 409/404/422 映射、别名与带日志重启）。
 
+电动车排班领域层 37 个用例覆盖：车辆/充电桩/停用登记与当天 6 车上限、
+电池上下界与整数校验、停用窗口边界与撤销幂等、字段别名兼容、最少车辆枚举
+（重叠班次必须两车、顺接班次可共车）、车位编号+设备类型逐位兼容、零间隙
+无法充电、零点电量足够可无桩运行、耗电量超上限无解、单间隙连续充电与每分钟
+1 单位、电池不超上限、同桩两车时段不相交、停用迫使早间过量充电跨阻断间隙、
+停用与生效充电冲突 409（边界相接允许）、多排班班次/车辆互斥而桩跨时段共享、
+版本零首次提交与逐次递增（首案 v1）、陈旧版本 409 且原安排保留、失败替换
+不动原方案、版本递增整份替换与空班次清空保留版本、清空后释放班次、跨运营日
+隔离、带日志重启完整重放排班/登记/停用状态并继续执行互斥规则、6 线程并发
+独立排班一致；HTTP 层另 9 个真实 socket 端到端用例（登记/读取、
+`/fleet/schedules` 别名路由与别名载荷、提交-重读-陈旧 409-替换-清空全流程、
+无解 422 保留旧案、404/422 映射、停用生命周期与冲突、多排班隔离、并发提交、
+带日志 HTTP 重启恢复）。另有 120 组随机对抗实例（含大量无解/大间隙/多桩停用）
+校验求解结果全部满足不变量且单例最快 0.1 秒内完成。
+
 ## 目录结构
 
 ```
@@ -270,15 +398,17 @@ accessibility-map/
 │   ├── geometry.py    # 共界折线、锚点、三种编辑的精确重映射与保护
 │   ├── service.py     # 场地/共界/草稿/审阅/发布/快照领域服务
 │   ├── booking.py     # 班次/订单/候补/封闭/改签的接驳预约领域服务
-│   ├── settlement.py  # 运营交接/司机核报/财务关账与不可变账单
-│   ├── persistence.py # 只增 JSONL 日志与确定性重放
+│   ├── settlement.py # 运营交接/司机核报/财务关账与不可变账单
+│   ├── fleet.py       # 电动车/充电桩登记、最少车辆排班与充电时段求解
+│   ├── persistence.py # 只增 JSONL 日志与确定性重放（三域共享事件类型）
 │   └── http_app.py    # 标准库 HTTP 传输与错误码映射
 ├── tests/
 │   ├── test_domain.py
 │   ├── test_booking.py
-│   ├── test_http.py
 │   ├── test_booking_http.py
 │   ├── test_settlement.py
-│   └── test_settlement_http.py
+│   ├── test_settlement_http.py
+│   ├── test_fleet.py
+│   └── test_fleet_http.py
 └── README.md
 ```
